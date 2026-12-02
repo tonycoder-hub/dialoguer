@@ -5,7 +5,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use console::{Key, Term};
+use console::{measure_text_width, Key, Term};
 
 #[cfg(feature = "completion")]
 use crate::completion::Completion;
@@ -574,6 +574,18 @@ where
             }
             let input = chars.iter().collect::<String>();
 
+            // The cursor is still on the last visual row. Rows above it belong to
+            // the wrapped prompt and must be cleared with it, or the success line
+            // is printed underneath the leftover text.
+            let rows_above = wrapped_rows_above_cursor(
+                prompt_len,
+                measure_text_width(&input),
+                term.size().1 as usize,
+                SubmitCursor::OnLastRow,
+            );
+            for _ in 0..rows_above {
+                render.add_line();
+            }
             term.clear_line()?;
             render.clear()?;
 
@@ -651,7 +663,7 @@ where
         loop {
             let default_string = self.default.as_ref().map(ToString::to_string);
 
-            render.input_prompt(
+            let prompt_len = render.input_prompt(
                 &self.prompt,
                 if self.show_default {
                     default_string.as_deref()
@@ -667,7 +679,17 @@ where
                 term.read_line()?
             };
 
-            render.add_line();
+            // `read_line` prints a newline, so the cursor is already past every
+            // row the prompt and the answer occupy.
+            let rows_above = wrapped_rows_above_cursor(
+                prompt_len,
+                measure_text_width(&input),
+                term.size().1 as usize,
+                SubmitCursor::PastInput,
+            );
+            for _ in 0..rows_above {
+                render.add_line();
+            }
             term.clear_line()?;
             render.clear()?;
 
@@ -718,6 +740,42 @@ where
     }
 }
 
+/// Where the cursor is after the user submits an input line.
+enum SubmitCursor {
+    /// `interact_text` leaves the cursor on the last occupied row.
+    OnLastRow,
+    /// `Term::read_line` prints a newline before returning.
+    PastInput,
+}
+
+/// Visual rows taken by `columns` of text on a terminal `term_width` wide.
+///
+/// The cursor row counts even when nothing has been typed.
+fn visual_rows(columns: usize, term_width: usize) -> usize {
+    if term_width == 0 {
+        1
+    } else {
+        columns.div_ceil(term_width).max(1)
+    }
+}
+
+/// Rows of the submitted prompt that sit above the cursor.
+///
+/// `clear_line` removes only the cursor row. Wrapped answers occupy more than
+/// that, and the rows left behind show up again under the reported value.
+fn wrapped_rows_above_cursor(
+    prompt_width: usize,
+    input_width: usize,
+    term_width: usize,
+    cursor: SubmitCursor,
+) -> usize {
+    let rows = visual_rows(prompt_width.saturating_add(input_width), term_width);
+    match cursor {
+        SubmitCursor::OnLastRow => rows.saturating_sub(1),
+        SubmitCursor::PastInput => rows,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -738,5 +796,72 @@ mod tests {
             .with_post_completion_text("Name")
             .default("Alice".to_string());
         assert_eq!(input.completion_prompt(), "Name");
+    }
+
+    #[test]
+    fn wrapped_input_is_cleared_above_the_cursor() {
+        // "Go: " is 4 columns. Sixteen columns of input on a 10-column terminal
+        // wrap onto a second row. Clearing only the cursor row leaves "Go: abcd".
+        let prompt = measure_text_width("Go: ");
+        let input = measure_text_width("abcdefghijklmnop");
+        assert_eq!(prompt, 4);
+        assert_eq!(input, 16);
+
+        assert_eq!(
+            wrapped_rows_above_cursor(prompt, input, 10, SubmitCursor::OnLastRow),
+            1,
+            "interact_text must clear the wrapped row above the cursor"
+        );
+        assert_eq!(
+            wrapped_rows_above_cursor(prompt, input, 10, SubmitCursor::PastInput),
+            2,
+            "interact must clear both rows, because read_line already moved past them"
+        );
+
+        // Text that fits on the prompt row keeps the previous clear counts.
+        let short = measure_text_width("abc");
+        assert_eq!(
+            wrapped_rows_above_cursor(prompt, short, 10, SubmitCursor::OnLastRow),
+            0
+        );
+        assert_eq!(
+            wrapped_rows_above_cursor(prompt, short, 10, SubmitCursor::PastInput),
+            1
+        );
+
+        // One column past two full rows needs a third row. A wide character is two columns.
+        assert_eq!(
+            wrapped_rows_above_cursor(
+                prompt,
+                measure_text_width(&"x".repeat(17)),
+                10,
+                SubmitCursor::OnLastRow
+            ),
+            2
+        );
+        assert_eq!(
+            wrapped_rows_above_cursor(
+                prompt,
+                measure_text_width("界界界"),
+                10,
+                SubmitCursor::OnLastRow
+            ),
+            0
+        );
+        assert_eq!(
+            wrapped_rows_above_cursor(
+                prompt,
+                measure_text_width("界界界界"),
+                10,
+                SubmitCursor::OnLastRow
+            ),
+            1
+        );
+
+        // A reported width of zero must not divide by zero.
+        assert_eq!(
+            wrapped_rows_above_cursor(prompt, input, 0, SubmitCursor::OnLastRow),
+            0
+        );
     }
 }
