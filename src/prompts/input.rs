@@ -770,21 +770,26 @@ fn clear_prompt(term: &Term, render: &mut TermThemeRenderer<'_>, plan: PromptCle
 
 /// 0-based row of the cursor after `columns` have been written.
 ///
-/// Pending wrap: an exact multiple of the width stays on the row it filled.
-/// Row after `n` columns is `n.saturating_sub(1) / width`, and 0 when `n` is 0.
-fn cursor_row_after(columns: usize, term_width: usize) -> usize {
+/// At the end of the text, pending wrap keeps an exact multiple of the width
+/// on the row it filled: `(columns - 1) / width`, and 0 when `columns` is 0.
+/// Mid-text, that same multiple means characters follow, so the terminal has
+/// already wrapped and the cursor is at column 0 of the next row:
+/// `columns / width`.
+fn cursor_row_after(columns: usize, term_width: usize, at_end: bool) -> usize {
     if term_width == 0 || columns == 0 {
         0
-    } else {
+    } else if at_end || columns % term_width != 0 {
         columns.saturating_sub(1) / term_width
+    } else {
+        columns / term_width
     }
 }
 
 /// Visual rows taken by `columns` of text.
 ///
 /// An exact multiple of `term_width` is one row per width columns (`div_ceil`),
-/// which is the same pending-wrap rule as [`cursor_row_after`]. Empty text
-/// still occupies the cursor row.
+/// matching pending wrap at the end of the text. Empty text still occupies
+/// the cursor row.
 fn visual_rows(columns: usize, term_width: usize) -> usize {
     if term_width == 0 {
         1
@@ -810,11 +815,12 @@ fn interact_text_clear_plan(
     position: usize,
     term_width: usize,
 ) -> PromptClear {
-    let cursor_columns =
-        prompt_width.saturating_add(measure_text_width(prefix_at_char(input, position)));
+    let prefix = prefix_at_char(input, position);
+    let cursor_columns = prompt_width.saturating_add(measure_text_width(prefix));
     let end_columns = prompt_width.saturating_add(measure_text_width(input));
-    let cursor_row = cursor_row_after(cursor_columns, term_width);
-    let last_row = cursor_row_after(end_columns, term_width);
+    let cursor_row = cursor_row_after(cursor_columns, term_width, prefix.len() == input.len());
+    // The last occupied row is the end of the text, so it keeps pending wrap.
+    let last_row = cursor_row_after(end_columns, term_width, true);
     PromptClear {
         move_down: last_row.saturating_sub(cursor_row),
         rows_above: last_row,
@@ -837,7 +843,7 @@ fn interact_clear_plan(
         .saturating_add(measure_text_width(initial_text))
         .saturating_add(measure_text_width(suffix));
     let content_rows = visual_rows(content_columns, term_width);
-    let echo_row = cursor_row_after(measure_text_width(initial_text), term_width);
+    let echo_row = cursor_row_after(measure_text_width(initial_text), term_width, true);
     let cursor_row = content_rows.saturating_add(echo_row);
     PromptClear {
         move_down: 0,
@@ -922,7 +928,7 @@ mod tests {
         assert_eq!(short.first_cleared_row(), Some(0));
         assert_eq!(interact_clear_plan(prompt, "", "abc", width).rows_above, 1);
 
-        // Exact multiple stays on one row (pending wrap). One more column wraps.
+        // End of text on an exact multiple stays on that row (pending wrap).
         assert_eq!(visual_rows(prompt + 6, width), 1);
         assert_eq!((prompt + 6).div_ceil(width), 1);
         let pending = interact_text_clear_plan(prompt, "abcdef", 6, width);
@@ -933,15 +939,24 @@ mod tests {
         assert_eq!(just_over.cursor_row, 1);
         assert_eq!(visual_rows(prompt + 7, width), 2);
 
-        // Wide characters are display columns, not chars. 4 + 8 columns wrap;
-        // the cursor before the last 界 is still on the first row.
+        // Position 6 is column 10, and characters follow, so the cursor has
+        // already wrapped to column 0 of the next row. Both rows are cleared.
+        let mid_boundary = interact_text_clear_plan(prompt, answer, 6, width);
+        assert_eq!(mid_boundary.cursor_row, 1);
+        assert_eq!(mid_boundary.move_down, 0);
+        assert_eq!(mid_boundary.first_cleared_row(), Some(0));
+        assert_eq!(mid_boundary.rows_cleared(), 2);
+
+        // Same boundary in display columns: three 界 are 6 columns, plus the
+        // 4-column prompt. The last 界 follows the cursor.
         let wide = "界界界界";
         assert_eq!(measure_text_width(wide), 8);
         assert_eq!(wide.chars().count(), 4);
-        let before_wrap = interact_text_clear_plan(prompt, wide, 3, width);
-        assert_eq!(before_wrap.cursor_row, 0);
-        assert_eq!(before_wrap.move_down, 1);
-        assert_eq!(before_wrap.first_cleared_row(), Some(0));
+        let wide_mid = interact_text_clear_plan(prompt, wide, 3, width);
+        assert_eq!(wide_mid.cursor_row, 1);
+        assert_eq!(wide_mid.move_down, 0);
+        assert_eq!(wide_mid.first_cleared_row(), Some(0));
+        assert_eq!(wide_mid.rows_cleared(), 2);
         let wide_end = interact_text_clear_plan(prompt, wide, 4, width);
         assert_eq!(wide_end.rows_cleared(), 2);
         assert_eq!(wide_end.first_cleared_row(), Some(0));
@@ -994,7 +1009,7 @@ mod tests {
         let long = "x".repeat(16);
         let echoing_wrap = interact_clear_plan(prompt, &long, "", width);
         assert_eq!(visual_rows(prompt + 16, width), 2);
-        assert_eq!(cursor_row_after(16, width), 1);
+        assert_eq!(cursor_row_after(16, width, true), 1);
         assert_eq!(
             echoing_wrap,
             PromptClear {
