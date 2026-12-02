@@ -574,20 +574,12 @@ where
             }
             let input = chars.iter().collect::<String>();
 
-            // The cursor is still on the last visual row. Rows above it belong to
-            // the wrapped prompt and must be cleared with it, or the success line
-            // is printed underneath the leftover text.
-            let rows_above = wrapped_rows_above_cursor(
-                prompt_len,
-                measure_text_width(&input),
-                term.size().1 as usize,
-                SubmitCursor::OnLastRow,
-            );
-            for _ in 0..rows_above {
-                render.add_line();
-            }
-            term.clear_line()?;
-            render.clear()?;
+            // Arrow keys and word movement leave the cursor on whichever row
+            // `position` is on. Move to the last occupied row before clearing
+            // upward, or the wrapped tail stays and the line above the prompt goes.
+            let plan =
+                interact_text_clear_plan(prompt_len, &input, position, term.size().1 as usize);
+            clear_prompt(term, &mut render, plan)?;
 
             if chars.is_empty() {
                 if let Some(ref default) = self.default {
@@ -679,19 +671,16 @@ where
                 term.read_line()?
             };
 
-            // `read_line` prints a newline, so the cursor is already past every
-            // row the prompt and the answer occupy.
-            let rows_above = wrapped_rows_above_cursor(
+            // `read_line_initial_text` returns only the suffix typed after the
+            // initial text, then echoes "\n{initial}". The initial text is still
+            // on the prompt line, and the echo can wrap onto further rows.
+            let plan = interact_clear_plan(
                 prompt_len,
-                measure_text_width(&input),
+                self.initial_text.as_deref().unwrap_or(""),
+                &input,
                 term.size().1 as usize,
-                SubmitCursor::PastInput,
             );
-            for _ in 0..rows_above {
-                render.add_line();
-            }
-            term.clear_line()?;
-            render.clear()?;
+            clear_prompt(term, &mut render, plan)?;
 
             if input.is_empty() {
                 if let Some(ref default) = self.default {
@@ -740,17 +729,62 @@ where
     }
 }
 
-/// Where the cursor is after the user submits an input line.
-enum SubmitCursor {
-    /// `interact_text` leaves the cursor on the last occupied row.
-    OnLastRow,
-    /// `Term::read_line` prints a newline before returning.
-    PastInput,
+/// How to erase a submitted input without touching the line above the prompt.
+///
+/// `clear_last_lines` only moves up, so the cursor has to sit on the last
+/// occupied row first. `rows_above` is then the number of prompt rows above
+/// that cursor. `clear_line` removes the cursor row itself.
+#[derive(Debug, PartialEq, Eq)]
+struct PromptClear {
+    move_down: usize,
+    rows_above: usize,
+    /// 0-based row of the cursor before `move_down`, relative to the first
+    /// row of this prompt.
+    cursor_row: usize,
 }
 
-/// Visual rows taken by `columns` of text on a terminal `term_width` wide.
+impl PromptClear {
+    /// First row that will be cleared, counting the prompt's first row as 0.
+    /// `None` means the clear reaches the line above the prompt.
+    #[cfg(test)]
+    fn first_cleared_row(&self) -> Option<usize> {
+        self.cursor_row
+            .saturating_add(self.move_down)
+            .checked_sub(self.rows_above)
+    }
+
+    #[cfg(test)]
+    fn rows_cleared(&self) -> usize {
+        self.rows_above.saturating_add(1)
+    }
+}
+
+fn clear_prompt(term: &Term, render: &mut TermThemeRenderer<'_>, plan: PromptClear) -> Result {
+    term.move_cursor_down(plan.move_down)?;
+    for _ in 0..plan.rows_above {
+        render.add_line();
+    }
+    term.clear_line()?;
+    render.clear()
+}
+
+/// 0-based row of the cursor after `columns` have been written.
 ///
-/// The cursor row counts even when nothing has been typed.
+/// Pending wrap: an exact multiple of the width stays on the row it filled.
+/// Row after `n` columns is `n.saturating_sub(1) / width`, and 0 when `n` is 0.
+fn cursor_row_after(columns: usize, term_width: usize) -> usize {
+    if term_width == 0 || columns == 0 {
+        0
+    } else {
+        columns.saturating_sub(1) / term_width
+    }
+}
+
+/// Visual rows taken by `columns` of text.
+///
+/// An exact multiple of `term_width` is one row per width columns (`div_ceil`),
+/// which is the same pending-wrap rule as [`cursor_row_after`]. Empty text
+/// still occupies the cursor row.
 fn visual_rows(columns: usize, term_width: usize) -> usize {
     if term_width == 0 {
         1
@@ -759,20 +793,56 @@ fn visual_rows(columns: usize, term_width: usize) -> usize {
     }
 }
 
-/// Rows of the submitted prompt that sit above the cursor.
+fn prefix_at_char(input: &str, position: usize) -> &str {
+    input
+        .char_indices()
+        .nth(position)
+        .map(|(index, _)| &input[..index])
+        .unwrap_or(input)
+}
+
+/// Clear plan for [`Input::interact_text_on`](Input::interact_text_on).
 ///
-/// `clear_line` removes only the cursor row. Wrapped answers occupy more than
-/// that, and the rows left behind show up again under the reported value.
-fn wrapped_rows_above_cursor(
+/// `position` is the char index of the cursor inside `input`.
+fn interact_text_clear_plan(
     prompt_width: usize,
-    input_width: usize,
+    input: &str,
+    position: usize,
     term_width: usize,
-    cursor: SubmitCursor,
-) -> usize {
-    let rows = visual_rows(prompt_width.saturating_add(input_width), term_width);
-    match cursor {
-        SubmitCursor::OnLastRow => rows.saturating_sub(1),
-        SubmitCursor::PastInput => rows,
+) -> PromptClear {
+    let cursor_columns =
+        prompt_width.saturating_add(measure_text_width(prefix_at_char(input, position)));
+    let end_columns = prompt_width.saturating_add(measure_text_width(input));
+    let cursor_row = cursor_row_after(cursor_columns, term_width);
+    let last_row = cursor_row_after(end_columns, term_width);
+    PromptClear {
+        move_down: last_row.saturating_sub(cursor_row),
+        rows_above: last_row,
+        cursor_row,
+    }
+}
+
+/// Clear plan for [`Input::interact_on`](Input::interact_on).
+///
+/// `suffix` is what `read_line` / `read_line_initial_text` returned. The
+/// initial text stays on screen in front of that suffix, and Enter echoes
+/// `\n{initial}`, which occupies more rows when it wraps.
+fn interact_clear_plan(
+    prompt_width: usize,
+    initial_text: &str,
+    suffix: &str,
+    term_width: usize,
+) -> PromptClear {
+    let content_columns = prompt_width
+        .saturating_add(measure_text_width(initial_text))
+        .saturating_add(measure_text_width(suffix));
+    let content_rows = visual_rows(content_columns, term_width);
+    let echo_row = cursor_row_after(measure_text_width(initial_text), term_width);
+    let cursor_row = content_rows.saturating_add(echo_row);
+    PromptClear {
+        move_down: 0,
+        rows_above: cursor_row,
+        cursor_row,
     }
 }
 
@@ -799,69 +869,148 @@ mod tests {
     }
 
     #[test]
-    fn wrapped_input_is_cleared_above_the_cursor() {
-        // "Go: " is 4 columns. Sixteen columns of input on a 10-column terminal
-        // wrap onto a second row. Clearing only the cursor row leaves "Go: abcd".
+    fn clearing_an_earlier_row_stops_at_the_prompt() {
+        // "Go: " is 4 columns. Sixteen columns of answer on a 10-column terminal
+        // occupy two rows. The cursor can still be on the prompt row.
         let prompt = measure_text_width("Go: ");
-        let input = measure_text_width("abcdefghijklmnop");
+        let answer = "abcdefghijklmnop";
+        let width = 10;
         assert_eq!(prompt, 4);
-        assert_eq!(input, 16);
-
+        assert_eq!(measure_text_width(answer), 16);
         assert_eq!(
-            wrapped_rows_above_cursor(prompt, input, 10, SubmitCursor::OnLastRow),
-            1,
-            "interact_text must clear the wrapped row above the cursor"
-        );
-        assert_eq!(
-            wrapped_rows_above_cursor(prompt, input, 10, SubmitCursor::PastInput),
-            2,
-            "interact must clear both rows, because read_line already moved past them"
+            visual_rows(prompt + 16, width),
+            (prompt + 16).div_ceil(width)
         );
 
-        // Text that fits on the prompt row keeps the previous clear counts.
-        let short = measure_text_width("abc");
+        let on_prompt_row = interact_text_clear_plan(prompt, answer, 0, width);
         assert_eq!(
-            wrapped_rows_above_cursor(prompt, short, 10, SubmitCursor::OnLastRow),
-            0
+            on_prompt_row,
+            PromptClear {
+                move_down: 1,
+                rows_above: 1,
+                cursor_row: 0,
+            }
         );
         assert_eq!(
-            wrapped_rows_above_cursor(prompt, short, 10, SubmitCursor::PastInput),
-            1
+            on_prompt_row.first_cleared_row(),
+            Some(0),
+            "clearing upward from the prompt row would erase the line above the prompt"
+        );
+        assert_eq!(on_prompt_row.rows_cleared(), 2);
+        assert_eq!(
+            on_prompt_row.rows_cleared(),
+            visual_rows(prompt + 16, width)
         );
 
-        // One column past two full rows needs a third row. A wide character is two columns.
+        // Submitting from the end of the answer does not move, and still stops
+        // at the prompt.
+        let at_end = interact_text_clear_plan(prompt, answer, answer.chars().count(), width);
         assert_eq!(
-            wrapped_rows_above_cursor(
-                prompt,
-                measure_text_width(&"x".repeat(17)),
-                10,
-                SubmitCursor::OnLastRow
+            at_end,
+            PromptClear {
+                move_down: 0,
+                rows_above: 1,
+                cursor_row: 1,
+            }
+        );
+        assert_eq!(at_end.first_cleared_row(), Some(0));
+        assert_eq!(at_end.rows_cleared(), visual_rows(prompt + 16, width));
+
+        // An answer that fits keeps a single row.
+        let short = interact_text_clear_plan(prompt, "abc", 3, width);
+        assert_eq!(short.rows_cleared(), 1);
+        assert_eq!(short.first_cleared_row(), Some(0));
+        assert_eq!(interact_clear_plan(prompt, "", "abc", width).rows_above, 1);
+
+        // Exact multiple stays on one row (pending wrap). One more column wraps.
+        assert_eq!(visual_rows(prompt + 6, width), 1);
+        assert_eq!((prompt + 6).div_ceil(width), 1);
+        let pending = interact_text_clear_plan(prompt, "abcdef", 6, width);
+        assert_eq!(pending.cursor_row, 0);
+        assert_eq!(pending.move_down, 0);
+        assert_eq!(pending.rows_cleared(), 1);
+        let just_over = interact_text_clear_plan(prompt, "abcdefg", 7, width);
+        assert_eq!(just_over.cursor_row, 1);
+        assert_eq!(visual_rows(prompt + 7, width), 2);
+
+        // Wide characters are display columns, not chars. 4 + 8 columns wrap;
+        // the cursor before the last 界 is still on the first row.
+        let wide = "界界界界";
+        assert_eq!(measure_text_width(wide), 8);
+        assert_eq!(wide.chars().count(), 4);
+        let before_wrap = interact_text_clear_plan(prompt, wide, 3, width);
+        assert_eq!(before_wrap.cursor_row, 0);
+        assert_eq!(before_wrap.move_down, 1);
+        assert_eq!(before_wrap.first_cleared_row(), Some(0));
+        let wide_end = interact_text_clear_plan(prompt, wide, 4, width);
+        assert_eq!(wide_end.rows_cleared(), 2);
+        assert_eq!(wide_end.first_cleared_row(), Some(0));
+
+        // A reported width of zero must not divide by zero or clear upward.
+        let unknown = interact_text_clear_plan(prompt, answer, 0, 0);
+        assert_eq!(unknown.move_down, 0);
+        assert_eq!(unknown.first_cleared_row(), Some(0));
+    }
+
+    #[test]
+    fn initial_text_that_wraps_is_cleared_with_its_echo() {
+        let prompt = measure_text_width("Go: ");
+        let width = 10;
+        let initial = "abcdefghij";
+        assert_eq!(prompt, 4);
+        assert!(prompt < width);
+        assert!(prompt + measure_text_width(initial) > width);
+
+        // The returned suffix is empty, but the initial text is what wrapped
+        // the prompt, and Enter echoes it on the following row.
+        let wrapped_by_initial = interact_clear_plan(prompt, initial, "", width);
+        assert_eq!(
+            wrapped_by_initial,
+            PromptClear {
+                move_down: 0,
+                rows_above: 2,
+                cursor_row: 2,
+            }
+        );
+        assert_eq!(wrapped_by_initial.first_cleared_row(), Some(0));
+        assert_eq!(wrapped_by_initial.rows_cleared(), 3);
+        // Ignoring the initial text would clear only the prompt row.
+        assert_eq!(interact_clear_plan(prompt, "", "", width).rows_above, 1);
+
+        // Suffix from read_line sits after the initial text on screen.
+        let with_suffix = interact_clear_plan(prompt, "abc", "defghijklm", width);
+        assert_eq!(with_suffix.rows_above, 2);
+        assert_eq!(with_suffix.first_cleared_row(), Some(0));
+        assert_eq!(
+            visual_rows(
+                prompt + measure_text_width("abc") + measure_text_width("defghijklm"),
+                width
             ),
             2
         );
-        assert_eq!(
-            wrapped_rows_above_cursor(
-                prompt,
-                measure_text_width("界界界"),
-                10,
-                SubmitCursor::OnLastRow
-            ),
-            0
-        );
-        assert_eq!(
-            wrapped_rows_above_cursor(
-                prompt,
-                measure_text_width("界界界界"),
-                10,
-                SubmitCursor::OnLastRow
-            ),
-            1
-        );
 
-        // A reported width of zero must not divide by zero.
+        // The echoed initial text wraps when it is wider than the terminal.
+        // Content is two rows and the echo's cursor is one row further down.
+        let long = "x".repeat(16);
+        let echoing_wrap = interact_clear_plan(prompt, &long, "", width);
+        assert_eq!(visual_rows(prompt + 16, width), 2);
+        assert_eq!(cursor_row_after(16, width), 1);
         assert_eq!(
-            wrapped_rows_above_cursor(prompt, input, 0, SubmitCursor::OnLastRow),
-            0
+            echoing_wrap,
+            PromptClear {
+                move_down: 0,
+                rows_above: 3,
+                cursor_row: 3,
+            }
         );
+        assert_eq!(echoing_wrap.first_cleared_row(), Some(0));
+
+        // Pending wrap: prompt + initial that fill the width exactly are one
+        // content row, with the cursor on the echoed initial.
+        assert_eq!(visual_rows(prompt + 6, width), (prompt + 6).div_ceil(width));
+        let pending = interact_clear_plan(prompt, "abcdef", "", width);
+        assert_eq!(pending.rows_above, 1);
+        assert_eq!(pending.first_cleared_row(), Some(0));
+        assert_eq!(pending.rows_cleared(), 2);
     }
 }
